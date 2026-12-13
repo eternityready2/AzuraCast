@@ -64,6 +64,9 @@ final class ClockWheelPlaybackPlanner
     private const int TEMPO_RULE_FROM_HOUR = 6;
     private const int TEMPO_RULE_UNTIL_HOUR = 19;
 
+    /** How far back "Oldest Track" looks for a song's last airing. */
+    private const int OLDEST_TRACK_LOOKBACK_DAYS = 14;
+
     public function __construct(
         private readonly EntityManagerInterface $em,
         private readonly StationQueueRepository $queueRepo,
@@ -592,7 +595,7 @@ final class ClockWheelPlaybackPlanner
         $noneFit = !$soft && $candidates[0]->getCalculatedLength() > $maxDuration;
         if (!$noneFit) {
             $algorithm = $slot->algorithm ?? ClockWheelSlotAlgorithms::Random;
-            $mediaQueue = $this->applyAlgorithm($mediaQueue, $candidates, $algorithm, $recentHistory);
+            $mediaQueue = $this->applyAlgorithm($mediaQueue, $candidates, $algorithm, $recentHistory, $station, $expectedPlayTime);
         }
 
         // Past picks the DMCA rules would turn down (a third song in a row from
@@ -820,7 +823,7 @@ final class ClockWheelPlaybackPlanner
             $algorithm = ClockWheelSlotAlgorithms::Sequential;
         }
 
-        $mediaQueue = $this->applyAlgorithm($mediaQueue, $candidates, $algorithm, $recentHistory);
+        $mediaQueue = $this->applyAlgorithm($mediaQueue, $candidates, $algorithm, $recentHistory, $station, $expectedPlayTime);
 
         $validTrack = $this->duplicatePrevention->preventDuplicates($mediaQueue, $recentHistory, false)
             ?? $this->duplicatePrevention->preventDuplicates($mediaQueue, $recentHistory, true)
@@ -1474,6 +1477,8 @@ final class ClockWheelPlaybackPlanner
         array $candidates,
         ClockWheelSlotAlgorithms $algorithm,
         array $recentHistory,
+        ?Station $station = null,
+        ?DateTimeImmutable $at = null,
     ): array {
         if ($algorithm === ClockWheelSlotAlgorithms::Random) {
             shuffle($mediaQueue);
@@ -1500,6 +1505,19 @@ final class ClockWheelPlaybackPlanner
         }
 
         if ($algorithm === ClockWheelSlotAlgorithms::OldestTrack) {
+            // The recent window is only the separation time (about 3 hours), so a
+            // song last aired yesterday or last week looked "never played" and tied
+            // with the songs that never aired; the stored order then won every time
+            // and a weekly show replayed the same few songs. Rank by the last airing
+            // in the past OLDEST_TRACK_LOOKBACK_DAYS too, and break ties at random.
+            if (null !== $station && null !== $at) {
+                foreach ($this->lastAiredSince($station, $mediaQueue, $at) as $songId => $ts) {
+                    if ($ts > ($histTimestamp[$songId] ?? 0)) {
+                        $histTimestamp[$songId] = $ts;
+                    }
+                }
+            }
+            shuffle($mediaQueue);
             usort(
                 $mediaQueue,
                 static function (StationPlaylistQueue $a, StationPlaylistQueue $b) use ($histTimestamp): int {
@@ -1602,5 +1620,43 @@ final class ClockWheelPlaybackPlanner
         }
 
         return $sorted;
+    }
+
+    /**
+     * Last airing (Unix time) of each queued song on this station in the
+     * OLDEST_TRACK_LOOKBACK_DAYS before $at, from the song history.
+     *
+     * @param StationPlaylistQueue[] $mediaQueue
+     *
+     * @return array<string, int>
+     */
+    private function lastAiredSince(Station $station, array $mediaQueue, DateTimeImmutable $at): array
+    {
+        $songIds = array_values(array_unique(array_map(
+            static fn (StationPlaylistQueue $q): string => (string)$q->song_id,
+            $mediaQueue
+        )));
+        if ([] === $songIds) {
+            return [];
+        }
+
+        $utc = new DateTimeZone('UTC');
+        $until = $at->setTimezone($utc);
+        $since = $until->modify(sprintf('-%d days', self::OLDEST_TRACK_LOOKBACK_DAYS));
+
+        $lastAired = [];
+        foreach (
+            $this->em->getConnection()->fetchAllAssociative(
+                'SELECT song_id, MAX(timestamp_start) AS last_at FROM song_history
+                WHERE station_id = ? AND timestamp_start >= ? AND timestamp_start <= ? AND song_id IN (?)
+                GROUP BY song_id',
+                [$station->id, $since->format('Y-m-d H:i:s'), $until->format('Y-m-d H:i:s'), $songIds],
+                [ParameterType::INTEGER, ParameterType::STRING, ParameterType::STRING, ArrayParameterType::STRING]
+            ) as $row
+        ) {
+            $lastAired[(string)$row['song_id']] = (new DateTimeImmutable((string)$row['last_at'], $utc))->getTimestamp();
+        }
+
+        return $lastAired;
     }
 }
