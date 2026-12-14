@@ -64,8 +64,12 @@ final class ClockWheelPlaybackPlanner
     private const int TEMPO_RULE_FROM_HOUR = 6;
     private const int TEMPO_RULE_UNTIL_HOUR = 19;
 
-    /** How far back "Oldest Track" looks for a song's last airing. */
-    private const int OLDEST_TRACK_LOOKBACK_DAYS = 14;
+    /**
+     * How far back "Oldest Track" looks for a song's last airing. Eight weeks: a
+     * weekly block (Rock Ready Saturday, ~55 songs from 394) plays the whole
+     * playlist before any song repeats. Song history is kept 60 days.
+     */
+    private const int OLDEST_TRACK_LOOKBACK_DAYS = 56;
 
     public function __construct(
         private readonly EntityManagerInterface $em,
