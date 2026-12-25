@@ -158,7 +158,8 @@ final class ClockWheelScheduler implements EventSubscriberInterface
             $historyMinutes
         );
 
-        $spot = $this->resolveImagingSpot($station, $wheel, $expectedPlayTime);
+        // Never on the interrupting lane: a spot there cuts the song on air.
+        $spot = $event->isInterrupting() ? null : $this->resolveImagingSpot($station, $wheel, $expectedPlayTime);
         if (null !== $spot) {
             if ($event->setNextSongs($spot)) {
                 $this->em->flush();

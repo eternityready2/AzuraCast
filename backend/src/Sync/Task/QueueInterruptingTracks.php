@@ -128,6 +128,12 @@ final class QueueInterruptingTracks extends AbstractTask
             $isSponsorBehindPace = isset($sponsorPlaylistIdsBehindPace[$playlist->id]);
 
             if ($playlist->schedule_items->count() > 0) {
+                // A scheduled jingle/liner pool is a time gate for its spots, not
+                // a programme starting: pushing it here cut the song on air.
+                if ($playlist->is_jingle && !$isSponsorBehindPace) {
+                    continue;
+                }
+
                 // Hard-interrupt (track_sensitive=false) for Strict-start schedules:
                 // fires exactly at the scheduled minute to cut over immediately.
                 if (
