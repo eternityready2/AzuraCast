@@ -270,3 +270,14 @@ Before enabling any new scheduled or jingle-type playlist on production:
 2. Check that the dev box's liquidsoap log has 0 `Switch to blank` lines and no unexpected
    `interrupting_requests:3] Prepared` lines.
 3. After the production go-live, check the same two log lines again.
+
+### Never reload Icecast or liquidsoap on air (Dec 2026)
+
+On 2026-12-25 at 12:36 CT, `supervisorctl signal HUP station_1:station_1_frontend` (to apply a mount
+setting) made Icecast stall about 85 s and then restart. The liquidsoap source got `ECONNRESET`, so
+listeners and the Live365 relay dropped.
+
+- Never HUP or restart Icecast or liquidsoap while the station is on air. Use the dev box, or a planned
+  night window agreed with the GM, outside :55–:08.
+- Change mount settings in AzuraCast's database only; they apply at the next planned restart.
+- A graceful nginx reload (`nginx -t && nginx -s reload`) is safe and does not drop streams.
