@@ -229,6 +229,12 @@ final class Scheduler
                 return false;
             }
 
+            // A scheduled jingle/liner pool only gates when its spots may air;
+            // it never owns the air, so it is not held to the narrowest block.
+            if ($playlist->is_jingle) {
+                return true;
+            }
+
             // A broad row (an all-day background rotation, say) must not bleed
             // into a narrower programme block open at the same moment. Equal
             // widths are left alone; those are deliberate co-programming.
@@ -339,6 +345,11 @@ final class Scheduler
         $narrowest = null;
 
         foreach ($station->playlists as $playlist) {
+            // Jingle/liner pools are time-gated, not programme blocks.
+            if ($playlist->is_jingle) {
+                continue;
+            }
+
             $seconds = $this->openScheduleSecondsForPlaylist($playlist, $tz, $at);
             if (null !== $seconds && (null === $narrowest || $seconds < $narrowest)) {
                 $narrowest = $seconds;
