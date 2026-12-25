@@ -11,6 +11,7 @@ use App\Entity\Enums\ClockWheelScheduleMode;
 use App\Entity\Enums\ClockWheelSlotAlgorithms;
 use App\Entity\Enums\ClockWheelSlotPoolModes;
 use App\Entity\Enums\ClockWheelSlotTypes;
+use App\Entity\Enums\PlaylistTypes;
 use App\Entity\Enums\StationMediaTypes;
 use App\Entity\Repository\StationQueueRepository;
 use App\Entity\Station;
@@ -21,6 +22,7 @@ use App\Entity\StationPlaylist;
 use App\Entity\StationQueue;
 use App\Entity\StationSchedule;
 use App\Event\Radio\RevalidateQueuedSong;
+use App\Radio\AutoDJ\AiredLength;
 use App\Radio\AutoDJ\DmcaComplianceListener;
 use App\Radio\AutoDJ\DuplicatePrevention;
 use App\Radio\AutoDJ\HourBoundaryPlanner;
@@ -64,6 +66,21 @@ final class ClockWheelPlaybackPlanner
     private const int TEMPO_RULE_FROM_HOUR = 6;
     private const int TEMPO_RULE_UNTIL_HOUR = 19;
 
+    /** The last minutes of a flexible wheel hour, planned so the hour lands on the ID. */
+    private const int LANDING_WINDOW_SECONDS = 900;
+
+    /** The Top-of-Hour swap's stretch/squeeze band for the song that closes the hour. */
+    private const float LANDING_STRETCH = 0.02;
+
+    /** How far air time may run from the plan by the end of the hour. */
+    private const array LANDING_DRIFT_SECONDS = [-24, -12, 0, 12, 24];
+
+    /** How long a wheel's closer lengths are reused before they are read again. */
+    private const int CLOSER_CACHE_SECONDS = 300;
+
+    /** @var array<int, array{int, float[]}> wheel id => [read at, sorted closer lengths] */
+    private array $closerLengthCache = [];
+
     /**
      * How far back "Oldest Track" looks for a song's last airing. Eight weeks: a
      * weekly block (Rock Ready Saturday, ~55 songs from 394) plays the whole
@@ -85,6 +102,7 @@ final class ClockWheelPlaybackPlanner
         private readonly SmartBlockAvailability $smartBlockAvailability,
         private readonly DmcaComplianceListener $dmca,
         private readonly TopOfHourClock $topOfHourClock,
+        private readonly AiredLength $airedLength,
     ) {
     }
 
@@ -600,6 +618,9 @@ final class ClockWheelPlaybackPlanner
         if (!$noneFit) {
             $algorithm = $slot->algorithm ?? ClockWheelSlotAlgorithms::Random;
             $mediaQueue = $this->applyAlgorithm($mediaQueue, $candidates, $algorithm, $recentHistory, $station, $expectedPlayTime);
+            if ($soft) {
+                $mediaQueue = $this->orderToLandOnId($wheel, $slot, $mediaQueue, $candidates, $secondsIntoHour);
+            }
         }
 
         // Past picks the DMCA rules would turn down (a third song in a row from
@@ -1361,6 +1382,172 @@ final class ClockWheelPlaybackPlanner
         ));
 
         return [] !== $kept ? $kept : $candidates;
+    }
+
+    /**
+     * The end of a flexible wheel hour, planned as a set the way FM schedulers
+     * backtime it. In the last 15 minutes the next song is the first one in the
+     * slot's own order that leaves a gap the Top-of-Hour swap can close with a
+     * song of this wheel's own: a gap a song fits even when the hour runs up to
+     * 24s early or late, or room for two more songs, or no gap (the song itself
+     * ends on the ID). Picked one at a time, a long song left 77s that nothing
+     * of the wheel's could fill and the ID went 30s early (Sun 4:59pm,
+     * 2026-11-29). With no such song the order is left as it was.
+     *
+     * @param StationPlaylistQueue[] $mediaQueue
+     * @param StationMedia[] $candidates
+     * @return StationPlaylistQueue[]
+     */
+    private function orderToLandOnId(
+        StationClockWheel $wheel,
+        StationClockWheelSlot $slot,
+        array $mediaQueue,
+        array $candidates,
+        int $secondsIntoHour,
+    ): array {
+        $remaining = self::HOUR_SECONDS - 1 - $secondsIntoHour;
+        if ($remaining <= 0 || $remaining > self::LANDING_WINDOW_SECONDS || count($mediaQueue) < 2) {
+            return $mediaQueue;
+        }
+
+        $closerLengths = $this->closerLengthsFor($wheel, $slot);
+        if ([] === $closerLengths) {
+            return $mediaQueue;
+        }
+        $twoSongs = 2 * min(max(60.0, $closerLengths[0]), 600.0);
+
+        $lengths = [];
+        foreach ($candidates as $media) {
+            $lengths[$media->id] = $this->airedLength->forMedia($media)['length'];
+        }
+
+        $best = null;
+        $bestScore = 0;
+        foreach ($mediaQueue as $index => $entry) {
+            $length = $lengths[$entry->media_id] ?? 0.0;
+            if ($length <= 0.0) {
+                continue;
+            }
+
+            $gap = $remaining - $length;
+            if (abs($gap) <= max(2.0, $remaining * self::LANDING_STRETCH)) {
+                $score = count(self::LANDING_DRIFT_SECONDS) + 1;
+            } elseif ($gap >= $twoSongs) {
+                $score = count(self::LANDING_DRIFT_SECONDS);
+            } elseif ($gap > 0) {
+                $score = 0;
+                foreach (self::LANDING_DRIFT_SECONDS as $drift) {
+                    if ($this->hasLengthNear($closerLengths, $gap + $drift)) {
+                        $score++;
+                    }
+                }
+            } else {
+                $score = 0;
+            }
+
+            if ($score > $bestScore) {
+                $best = $index;
+                $bestScore = $score;
+            }
+            if ($score >= count(self::LANDING_DRIFT_SECONDS)) {
+                break;
+            }
+        }
+
+        if (null === $best || $best === array_key_first($mediaQueue)) {
+            return $mediaQueue;
+        }
+
+        $pick = $mediaQueue[$best];
+        unset($mediaQueue[$best]);
+
+        $this->logger->info('Clock Wheel: end of hour planned to land on the ID.', [
+            'clock_wheel_id' => $wheel->id,
+            'seconds_to_id' => $remaining,
+            'media_id' => $pick->media_id,
+            'length' => $lengths[$pick->media_id] ?? null,
+            'score' => $bestScore,
+        ]);
+
+        return [$pick, ...array_values($mediaQueue)];
+    }
+
+    /**
+     * True when a song in $sortedLengths can be stretched or squeezed onto $seconds.
+     *
+     * @param float[] $sortedLengths
+     */
+    private function hasLengthNear(array $sortedLengths, float $seconds): bool
+    {
+        if ($seconds <= 0.0) {
+            return false;
+        }
+
+        $low = $seconds * (1 - self::LANDING_STRETCH);
+        $high = $seconds * (1 + self::LANDING_STRETCH);
+        $lo = 0;
+        $hi = count($sortedLengths);
+        while ($lo < $hi) {
+            $mid = intdiv($lo + $hi, 2);
+            if ($sortedLengths[$mid] < $low) {
+                $lo = $mid + 1;
+            } else {
+                $hi = $mid;
+            }
+        }
+
+        return $lo < count($sortedLengths) && $sortedLengths[$lo] <= $high;
+    }
+
+
+    /**
+     * Aired lengths (shortest first) of the songs the Top-of-Hour swap may close
+     * this wheel's hour with: the slot's own playlist and the wheel's enabled
+     * rotation playlists (TopOfHourSongSwapSelector::getEligiblePlaylists).
+     * Read once per wheel every few minutes: the log build asks for every pick.
+     *
+     * @return float[]
+     */
+    private function closerLengthsFor(StationClockWheel $wheel, StationClockWheelSlot $slot): array
+    {
+        $playlistIds = [];
+        foreach ($wheel->slots as $wheelSlot) {
+            $playlist = $wheelSlot->playlist;
+            if (
+                $playlist instanceof StationPlaylist
+                && ($wheelSlot === $slot || ($playlist->is_enabled && !$playlist->is_jingle && PlaylistTypes::Standard === $playlist->type))
+            ) {
+                $playlistIds[$playlist->id] = $playlist->id;
+            }
+        }
+        if ([] === $playlistIds) {
+            return [];
+        }
+        ksort($playlistIds);
+
+        $key = crc32($wheel->id . ':' . implode(',', $playlistIds));
+        $cached = $this->closerLengthCache[$key] ?? null;
+        if (null !== $cached && time() - $cached[0] < self::CLOSER_CACHE_SECONDS) {
+            return $cached[1];
+        }
+
+        /** @var StationMedia[] $closers */
+        $closers = $this->em->createQuery(
+            'SELECT DISTINCT m FROM App\Entity\StationMedia m
+            JOIN App\Entity\StationPlaylistMedia spm WITH spm.media = m
+            WHERE spm.playlist IN (:playlists) AND m.type = :type'
+        )->setParameter('playlists', array_values($playlistIds))
+            ->setParameter('type', ClockWheelSlotTypes::Music->value)
+            ->getResult();
+        $lengths = array_values(array_filter(array_map(
+            fn(StationMedia $m): float => $this->airedLength->forMedia($m)['length'],
+            $closers
+        ), static fn(float $length): bool => $length > 30.0));
+        sort($lengths);
+
+        $this->closerLengthCache[$key] = [time(), $lengths];
+
+        return $lengths;
     }
 
     /**
