@@ -251,3 +251,22 @@ ssh jeremiah@67.225.188.121 "sudo docker compose -f /var/azuracast/docker-compos
 - review `backend/src/Controller/Api/Admin/Updates/GetUpdatesAction.php` for release/update logic drift
 - review `util/docker/stations/setup/liquidsoap.sh` if upstream changed again
 - confirm the intended next version number is still correct
+
+## Station Imaging And Scheduled Jingle Playlists (Dec 2026)
+
+Dead air on production, 2026-12-24 23:13–23:46 CT: `QueueInterruptingTracks` pushed a track to
+`interrupting_requests` every minute while any enabled playlist with a schedule was inside its window.
+The scheduled "Imaging - " jingle playlists triggered it, and the interrupting fallback
+(`track_sensitive=false`) cut the song on air and fell to blank.
+
+- `1f4374e`: scheduled `is_jingle` playlists are skipped in `QueueInterruptingTracks`; `ClockWheelScheduler`
+  never returns an imaging spot for an interrupting `BuildQueue`.
+- `cedc769`: jingle schedules gate when their spots may play but never own the air
+  (`Scheduler::narrowestOpenScheduleSeconds` / `isPlaylistAllowedAt`).
+
+Before enabling any new scheduled or jingle-type playlist on production:
+
+1. Run it on the dev box for at least 2 full hours, including a top of the hour.
+2. Check that the dev box's liquidsoap log has 0 `Switch to blank` lines and no unexpected
+   `interrupting_requests:3] Prepared` lines.
+3. After the production go-live, check the same two log lines again.
