@@ -66,7 +66,9 @@ final class FlexibleScheduleRuntimeConfiguration implements EventSubscriberInter
         $checkData = [];
 
         foreach ($station->playlists as $playlist) {
-            if (!$playlist->is_enabled) {
+            // Jingle/liner pools are time gates for spots, not programmes: a
+            // deadline here cut the song on air when a spot window opened.
+            if (!$playlist->is_enabled || $playlist->is_jingle) {
                 continue;
             }
 
