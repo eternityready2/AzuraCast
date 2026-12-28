@@ -16,7 +16,7 @@ Before you start, choose these values for the deployment:
 Always create a database backup before starting the release flow.
 
 ```bash
-ssh jeremiah@67.225.188.121 "sudo docker compose -f /var/azuracast/docker-compose.yml exec -T web sh -c 'mariadb-dump -u azuracast -pKpWY7dkZhHpF azuracast > /var/azuracast/backups/pre-release-\$(date +%Y%m%d-%H%M%S).sql && echo DONE'"
+ssh jeremiah@67.225.188.121 "sudo docker compose -f /var/azuracast/docker-compose.yml exec -T web sh -c 'mariadb-dump -u azuracast -p\"\$MYSQL_PASSWORD\" azuracast > /var/azuracast/backups/pre-release-\$(date +%Y%m%d-%H%M%S).sql && echo DONE'"
 ```
 
 Verify the backup landed and is non-zero:
