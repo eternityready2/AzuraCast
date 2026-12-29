@@ -159,6 +159,19 @@ final class AiDjShiftLifecycleRuntimeTask extends AbstractTask
         $this->clearStuckAiDjSpeech($station, $backend);
 
         $now = new DateTimeImmutable('now', $station->getTimezoneObject());
+
+        // A shift that opens at the midnight boundary gets its welcome staged in
+        // the Top-of-Hour lane before the ID, so it airs straight after the ID
+        // and before the first song. Runs before the active-shift check: in the
+        // minutes before such a boundary there is usually no shift on air yet.
+        try {
+            $this->lifecycleListener->prestageTopOfHourWelcome($station, $backend, $now);
+        } catch (Throwable $e) {
+            $this->logger->error('AI DJ: Top-of-Hour welcome staging failed.', [
+                'station_id' => $station->id,
+                'exception' => $e->getMessage(),
+            ]);
+        }
         $schedule = $this->scheduler->findActiveSchedule($station->id, $now);
         $runtimeShiftKey = 'ai_dj_runtime_shift_' . $station->id;
 
@@ -217,6 +230,12 @@ final class AiDjShiftLifecycleRuntimeTask extends AbstractTask
             $welcomeRecoveryOpen
             && !$this->hasDurableWelcome($station, $dj, $startsAt, $endsAt)
         ) {
+            // A welcome staged in the Top-of-Hour lane is waiting to air (or is
+            // airing) straight after the ID: leave it alone.
+            if ($this->lifecycleListener->isPrestagedWelcomePending($station, $backend, $schedule, $startsAt, $now)) {
+                return;
+            }
+
             // A welcome becomes durable only after Liquidsoap reports it on air and
             // SongHistory records the metadata. If rendering/queueing was lost before
             // playout, clear volatile guards so a later heartbeat can recover it.
@@ -627,7 +646,11 @@ final class AiDjShiftLifecycleRuntimeTask extends AbstractTask
     ): bool {
         try {
             $utc = new DateTimeZone('UTC');
-            $startsAtUtc = $startsAt->setTimezone($utc);
+            // A welcome staged straight after the ID airs a little before the
+            // shift's own start time; it is still this shift's welcome.
+            $startsAtUtc = $startsAt
+                ->modify('-' . AiDjShiftLifecycleListener::WELCOME_LOOKBACK_SECONDS . ' seconds')
+                ->setTimezone($utc);
             $endsAtUtc = $endsAt->setTimezone($utc);
 
             // Only SongHistory is an on-air marker for direct AI DJ speech. A

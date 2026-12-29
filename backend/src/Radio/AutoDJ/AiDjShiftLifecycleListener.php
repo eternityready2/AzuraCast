@@ -50,6 +50,32 @@ final class AiDjShiftLifecycleListener implements EventSubscriberInterface
 
     private const int STATE_GRACE_SECONDS = 3600;
 
+    /**
+     * Shows that open right after an hour boundary get their DJ welcome staged
+     * into the Top-of-Hour lane, straight after the Station ID (boss, 2026-12-28:
+     * "kims intro opens hymns and favorites at night so it must play right after
+     * id ends intro rather than 1 song before"). Hours are station-local; 0 =
+     * the midnight ID that opens Hymns & Favorites.
+     */
+    private const array TOH_WELCOME_BOUNDARY_HOURS = [0];
+
+    // A shift counts as opening at the boundary if it starts within this many
+    // seconds after it (Kim's overnight shift starts at 00:01:00).
+    private const int TOH_WELCOME_MAX_START_OFFSET_SECONDS = 120;
+
+    // Stage the welcome in the last minutes before the boundary, once the ID is
+    // staged in its own queue, and never in the final seconds before the ID.
+    private const int TOH_WELCOME_STAGE_FROM_SECONDS = 300;
+    private const int TOH_WELCOME_STAGE_UNTIL_SECONDS = 5;
+
+    // A welcome that aired after the ID (before the shift's own start time)
+    // still counts as this shift's welcome.
+    public const int WELCOME_LOOKBACK_SECONDS = 600;
+
+    // How long after the shift start the normal welcome path waits for a
+    // pre-staged welcome to reach air before it recovers on its own.
+    private const int TOH_WELCOME_WAIT_SECONDS = 300;
+
     public function __construct(
         private readonly AiDjScheduler $scheduler,
         private readonly AiDjGenerator $generator,
@@ -208,9 +234,16 @@ final class AiDjShiftLifecycleListener implements EventSubscriberInterface
             $station,
             $dj,
             'DJ Welcome',
-            $startsAt,
+            $startsAt->modify('-' . self::WELCOME_LOOKBACK_SECONDS . ' seconds'),
             $endsAt,
         );
+
+        if (!$welcomeAlreadyExists && $this->isPrestagedWelcomePending($station, $backend, $schedule, $startsAt, $now)) {
+            // The welcome is waiting in (or playing from) the Top-of-Hour lane
+            // right after the ID. Do not queue a second one.
+            return false;
+        }
+
         $welcomeWindowEndsAt = $startsAt->modify('+' . self::WELCOME_WINDOW_SECONDS . ' seconds');
         $welcomeWindowOpen = $now >= $startsAt
             && $now < $welcomeWindowEndsAt
@@ -247,6 +280,212 @@ final class AiDjShiftLifecycleListener implements EventSubscriberInterface
         $this->cache->set('ai_dj_talk_cooldown_' . $station->id, time(), 300);
 
         return true;
+    }
+
+    /**
+     * Stage the welcome of a shift that opens at an hour boundary into the
+     * Top-of-Hour lane, so it airs straight after the Station ID and before the
+     * first song of the new hour. The lane (top_of_hour_id -> top_of_hour_news
+     * -> hold) already plays a news bulletin that way: the item follows the ID
+     * with no gap and the held first song starts when it ends. Pushing the
+     * welcome into the normal Requests queue instead would either play it
+     * muted under the ID or one song late.
+     */
+    public function prestageTopOfHourWelcome(Station $station, Liquidsoap $backend, DateTimeImmutable $now): void
+    {
+        if ($this->linearLogPreviewContext->isActive()) {
+            return;
+        }
+
+        $tz = $station->getTimezoneObject();
+        $now = $now->setTimezone($tz);
+        $boundary = $now->setTime((int)$now->format('G'), 0, 0)->modify('+1 hour');
+        $secondsToBoundary = $boundary->getTimestamp() - $now->getTimestamp();
+
+        if (
+            !in_array((int)$boundary->format('G'), self::TOH_WELCOME_BOUNDARY_HOURS, true)
+            || $secondsToBoundary > self::TOH_WELCOME_STAGE_FROM_SECONDS
+            || $secondsToBoundary < self::TOH_WELCOME_STAGE_UNTIL_SECONDS
+        ) {
+            return;
+        }
+
+        $probe = $boundary->modify('+' . self::TOH_WELCOME_MAX_START_OFFSET_SECONDS . ' seconds');
+        $schedule = $this->scheduler->findActiveSchedule($station->id, $probe);
+        if (!$schedule instanceof AiDjSchedule) {
+            return;
+        }
+
+        $shift = $this->scheduler->getShiftWindow($station, $schedule, $probe);
+        $startsAt = $shift['starts_at'];
+        $endsAt = $shift['ends_at'];
+        $startOffset = $startsAt->getTimestamp() - $boundary->getTimestamp();
+        if ($startOffset < 0 || $startOffset > self::TOH_WELCOME_MAX_START_OFFSET_SECONDS) {
+            return;
+        }
+
+        // A shift already running across the boundary has had its welcome.
+        $scheduleNow = $this->scheduler->findActiveSchedule($station->id, $now);
+        if ($scheduleNow instanceof AiDjSchedule && $scheduleNow->getId() === $schedule->getId()) {
+            return;
+        }
+
+        $dj = $schedule->getAiDj();
+        if (
+            $this->hasDurableShiftMarker(
+                $station,
+                $dj,
+                'DJ Welcome',
+                $startsAt->modify('-' . self::WELCOME_LOOKBACK_SECONDS . ' seconds'),
+                $endsAt,
+            )
+        ) {
+            return;
+        }
+
+        try {
+            $idStaged = !$backend->isQueueEmpty($station, LiquidsoapQueues::TopOfHour);
+            $laneActive = 'true' === trim(implode('', $backend->command($station, 'top_of_hour_id_control.active')));
+            $newsQueue = $this->readQueueIds($backend->command($station, 'top_of_hour_news.queue'));
+        } catch (Throwable $e) {
+            $this->logger->error('AI DJ: Top-of-Hour welcome staging could not read the lane.', [
+                'exception' => $e->getMessage(),
+            ]);
+            return;
+        }
+
+        // Nothing to follow: without a staged ID the lane never plays, so the
+        // normal welcome path after the shift start takes over.
+        if (!$idStaged && !$laneActive) {
+            return;
+        }
+
+        $stageKey = $this->getPrestageKey($station, $schedule, $startsAt);
+        $stagedRid = $this->cache->get($stageKey);
+        if (null !== $stagedRid) {
+            // Already staged and still waiting, or the ID is on air and the lane
+            // owns it now: never push a second copy.
+            if ($laneActive || in_array((string)$stagedRid, $newsQueue, true)) {
+                return;
+            }
+            // The ID was re-staged and the lane queue was cleared: stage again.
+        }
+
+        $clipPath = $this->generator->generateShiftIntro($dj, $station);
+        if (null === $clipPath) {
+            return;
+        }
+
+        // TTS is synchronous; re-check the boundary and the lane after rendering.
+        $freshNow = new DateTimeImmutable('now', $tz);
+        if ($boundary->getTimestamp() - $freshNow->getTimestamp() < self::TOH_WELCOME_STAGE_UNTIL_SECONDS) {
+            $this->logger->warning('AI DJ: Top-of-Hour welcome rendered too late to stage; normal welcome path will run.', [
+                'dj' => $dj->getName(),
+            ]);
+            return;
+        }
+
+        $title = 'DJ Welcome';
+        $track = sprintf(
+            'annotate:title="%s",artist="%s",liq_cross_duration="0",' .
+            'liq_fade_in="0",liq_fade_out="0",liq_cue_in="0",' .
+            'jingle_mode="true",azuracast_autocue="false":%s',
+            $title,
+            $dj->getName(),
+            $clipPath,
+        );
+
+        try {
+            $result = $backend->command($station, 'top_of_hour_news.push ' . $track);
+        } catch (Throwable $e) {
+            $this->logger->error('AI DJ: Failed to stage Top-of-Hour welcome.', [
+                'dj' => $dj->getName(),
+                'exception' => $e->getMessage(),
+            ]);
+            return;
+        }
+
+        $rid = trim(implode('', $result));
+        if ('' === $rid || !ctype_digit($rid)) {
+            $this->logger->error('AI DJ: Top-of-Hour lane refused the welcome.', [
+                'dj' => $dj->getName(),
+                'result' => $rid,
+            ]);
+            return;
+        }
+
+        $ttl = $this->getStateTtl($endsAt, $freshNow);
+        $this->cache->set($stageKey, $rid, $ttl);
+        $this->cache->set('ai_dj_talk_cooldown_' . $station->id, time(), 600);
+        $this->createQueueEntry($station, $dj->getName(), $clipPath, $title);
+
+        $this->logger->info('AI DJ: Staged shift welcome in the Top-of-Hour lane, straight after the Station ID.', [
+            'dj' => $dj->getName(),
+            'clip' => basename($clipPath),
+            'rid' => $rid,
+            'boundary' => $boundary->format(DATE_ATOM),
+        ]);
+    }
+
+    /**
+     * True while a welcome staged in the Top-of-Hour lane may still reach air.
+     * Once the wait is over and it has not aired, the stranded request is
+     * removed from the lane so it can never play at a later hour, and the
+     * normal welcome path recovers.
+     */
+    public function isPrestagedWelcomePending(
+        Station $station,
+        Liquidsoap $backend,
+        AiDjSchedule $schedule,
+        DateTimeImmutable $startsAt,
+        DateTimeImmutable $now,
+    ): bool {
+        $stageKey = $this->getPrestageKey($station, $schedule, $startsAt);
+        $stagedRid = $this->cache->get($stageKey);
+        if (null === $stagedRid) {
+            return false;
+        }
+
+        if ($now->getTimestamp() < $startsAt->getTimestamp() + self::TOH_WELCOME_WAIT_SECONDS) {
+            return true;
+        }
+
+        try {
+            $laneActive = 'true' === trim(implode('', $backend->command($station, 'top_of_hour_id_control.active')));
+            if ($laneActive) {
+                return true;
+            }
+
+            $newsQueue = $this->readQueueIds($backend->command($station, 'top_of_hour_news.queue'));
+            if (in_array((string)$stagedRid, $newsQueue, true)) {
+                $backend->command($station, 'top_of_hour_news.remove ' . $stagedRid);
+                $this->logger->warning('AI DJ: Removed a Top-of-Hour welcome that never aired; recovering normally.', [
+                    'rid' => $stagedRid,
+                ]);
+            }
+        } catch (Throwable $e) {
+            $this->logger->error('AI DJ: Could not check the staged Top-of-Hour welcome.', [
+                'exception' => $e->getMessage(),
+            ]);
+        }
+
+        $this->cache->delete($stageKey);
+        return false;
+    }
+
+    private function getPrestageKey(Station $station, AiDjSchedule $schedule, DateTimeImmutable $startsAt): string
+    {
+        return 'ai_dj_toh_welcome_' . $station->id . '_' . $schedule->getId() . '_' . $startsAt->getTimestamp();
+    }
+
+    /**
+     * @param string[] $result
+     * @return string[]
+     */
+    private function readQueueIds(array $result): array
+    {
+        $ids = preg_split('/\s+/', trim(implode(' ', $result))) ?: [];
+        return array_values(array_filter($ids, static fn(string $id): bool => ctype_digit($id)));
     }
 
     private function resolveDirectRequestAirTime(
