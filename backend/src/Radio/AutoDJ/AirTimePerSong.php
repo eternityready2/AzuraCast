@@ -99,10 +99,13 @@ final class AirTimePerSong
     /** @return array<string, float> */
     private function measure(Station $station): array
     {
-        /** @var list<array{t: string, media_id: int|string|null, length: string|null, is_programme: int|string|null, title: string}> $rows */
-        $rows = $this->em->getConnection()->fetchAllAssociative(
+        $connection = $this->em->getConnection();
+
+        /** @var list<array{t: string, media_id: int|string|null, length: string|null, is_programme: int|string|null, title: string, artist: string}> $rows */
+        $rows = $connection->fetchAllAssociative(
             'SELECT TIMESTAMPDIFF(MICROSECOND, \'1970-01-01 00:00:00\', sh.timestamp_start) / 1000000 AS t,
-                sh.media_id, sm.length, sp.is_programme, COALESCE(sh.title, \'\') AS title
+                sh.media_id, sm.length, sp.is_programme, COALESCE(sh.title, \'\') AS title,
+                COALESCE(sh.artist, \'\') AS artist
             FROM song_history sh
             LEFT JOIN station_media sm ON sm.id = sh.media_id
             LEFT JOIN station_playlists sp ON sp.id = sh.playlist_id
@@ -110,6 +113,17 @@ final class AirTimePerSong
             ORDER BY sh.timestamp_start, sh.id',
             [$station->id, gmdate('Y-m-d H:i:s', time() - self::DAYS * 86400)]
         );
+
+        // Talk that airs between songs has no media row: the AI DJs' clips
+        // (credited to the DJ's name) and the AI News bulletin. Any other row
+        // without media is a song whose file has since been removed (or a
+        // stream show's own track titles), not time between songs.
+        $djNames = [];
+        foreach ($connection->fetchFirstColumn('SELECT name FROM ai_dj WHERE station_id = ?', [$station->id]) as $name) {
+            $djNames[strtolower(trim((string)$name))] = true;
+        }
+        $isTalk = static fn(array $row): bool => 'News Hour' === $row['title']
+            || isset($djNames[strtolower(trim($row['artist']))]);
 
         $tz = $station->getTimezoneObject();
         $isSong = static fn(array $row): bool => null !== $row['media_id']
@@ -126,15 +140,25 @@ final class AirTimePerSong
             }
 
             // The next item the log plans: talk in between is part of this song's time.
+            // A removed song in between is not: its own length was being counted
+            // as this song's, so a week after 277 Christmas songs were deleted
+            // (Sat 2026-12-26) weekday songs measured +31-59s instead of about 0,
+            // the log spaced every line ~45s apart, the 11pm hour ran out of
+            // lines at 11:51 and the air went quiet 23:56:36-23:59:29 (Mon
+            // 2026-12-28). Such a pair is not measured at all.
             $next = null;
+            $spansRemoved = false;
             for ($j = $i + 1; $j < $count; $j++) {
                 if (null !== $rows[$j]['media_id']) {
                     $next = $rows[$j];
                     break;
                 }
+                if (!$isTalk($rows[$j])) {
+                    $spansRemoved = true;
+                }
             }
             // The hour's last song is followed by the ID, and a show by its own window.
-            if (null === $next || !$isSong($next)) {
+            if (null === $next || $spansRemoved || !$isSong($next)) {
                 continue;
             }
 
