@@ -575,12 +575,23 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                     # Discard the currently playing song so it cannot resume after
                     # the ID. This must happen whenever the ID didn't start early
                     # (i.e. the song was mid-play, not just beginning).
-                    if not started_early then
+                    #
+                    # An item that has not aired is not interrupted. One loaded
+                    # under a stream show (the 7-9am Morning Show) sat in the
+                    # transport unplayed; discarding it here made it and the
+                    # prefetched song start in the same second at 9:00:39, the
+                    # song aired under the spot's title, was never logged, and
+                    # was offered again at 9:49 (Tue 2026-12-29). Such an item
+                    # is held instead and opens the hour at release.
+                    transport_elapsed = azuracast.autodj_transport().elapsed()
+                    if not started_early and transport_elapsed > 1.0 then
                         # A clean-cut marker left armed by an earlier hour turns the
                         # discard into a no-op and the cut song carries on after the
                         # ID (2:59am 2026-09-24). This cut starts fresh.
                         azuracast.autodj_clean_cut_pending := false
                         azuracast.discard_autodj_current_cleanly()
+                    elsif not started_early then
+                        log("Top-of-Hour ID: the loaded AutoDJ item has not aired (#{transport_elapsed}s); held to open the hour.")
                     end
                     # If no next song is ready yet, prefetch it now so the new hour
                     # opens at release instead of after a fetch + AutoCue delay
