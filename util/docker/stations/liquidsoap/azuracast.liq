@@ -124,6 +124,11 @@ let settings.azuracast.smart_duck_delay = settings.make(
     3.0
 )
 
+let settings.azuracast.dry_air_grace = settings.make(
+    description="Seconds the air may stay dry (no music, no voiceover) under smart ducking before the station fallback file takes over.",
+    30.0
+)
+
 #<-----
 Variables
 ----->#
@@ -894,11 +899,31 @@ def azuracast.duck(~id="duck", ~voiceover, music) =
         # This Liquidsoap version's smooth_add does not expose configurable
         # fade timing. smart_duck_delay is kept as an operator-facing reserve
         # for versions that add that capability.
-        smooth_add(
+        ducked = smooth_add(
             p=settings.azuracast.smart_duck_attenuation(),
             normal=music,
             special=voiceover
         )
+
+        # smooth_add pads the voiceover lane with blank(), so the mix is ready
+        # even when nothing plays: with the AutoDJ empty the air was silent
+        # and the station fallback file could never take over (23:56:36 to
+        # 23:59:29, Mon 2026-12-28). The mix stays on the air through a short
+        # dry spell (the Top-of-Hour lane owns the last 30s before an ID) and
+        # hands the air to the fallback once it has been dry longer.
+        dry_since = ref(0.)
+        def has_air() =
+            if source.is_ready(music) or source.is_ready(voiceover) then
+                dry_since := 0.
+                true
+            elsif dry_since() == 0. then
+                dry_since := time()
+                true
+            else
+                time() - dry_since() < settings.azuracast.dry_air_grace()
+            end
+        end
+        source.available(id=id, ducked, has_air)
     else
         fallback(id=id, track_sensitive=false, [voiceover, music])
     end
