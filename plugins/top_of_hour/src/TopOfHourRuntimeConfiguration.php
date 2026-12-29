@@ -591,7 +591,13 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                         azuracast.autodj_clean_cut_pending := false
                         azuracast.discard_autodj_current_cleanly()
                     elsif not started_early then
-                        log("Top-of-Hour ID: the loaded AutoDJ item has not aired (#{transport_elapsed}s); held to open the hour.")
+                        # Arm the one-shot clean-cut marker (its only consumer is the
+                        # crossfade at the next track start): the held item then starts
+                        # alone, and no buffered frames of an older song can mix into it
+                        # at a HARD :00, where no release mute runs. It never skips or
+                        # drops the held item itself.
+                        azuracast.autodj_clean_cut_pending := true
+                        log("Top-of-Hour ID: no aired AutoDJ item (#{transport_elapsed}s); the loaded item is held to open the hour.")
                     end
                     # If no next song is ready yet, prefetch it now so the new hour
                     # opens at release instead of after a fetch + AutoCue delay

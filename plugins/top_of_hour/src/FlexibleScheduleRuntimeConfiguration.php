@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Plugin\TopOfHour;
 
+use App\Entity\Enums\PlaylistSources;
 use App\Entity\StationPlaylist;
 use App\Entity\StationSchedule;
 use App\Event\Radio\WriteLiquidsoapConfiguration;
@@ -68,7 +69,19 @@ final class FlexibleScheduleRuntimeConfiguration implements EventSubscriberInter
         foreach ($station->playlists as $playlist) {
             // Jingle/liner pools are time gates for spots, not programmes: a
             // deadline here cut the song on air when a spot window opened.
-            if (!$playlist->is_enabled || $playlist->is_jingle) {
+            //
+            // A remote stream programme is switched onto the air by its own
+            // schedule switch, so it is never late, and it sends no metadata of
+            // its own: at its deadline the watchdog read the last AutoDJ
+            // metadata from before the show and "advanced" the AutoDJ item
+            // loaded to open the next hour. At 7:01 the Morning Show's deadline
+            // discarded the 9:00 opener; at the 9:00 hand-back it and the next
+            // song started in the same second (Mon/Tue 2026-12-28/29).
+            if (
+                !$playlist->is_enabled
+                || $playlist->is_jingle
+                || PlaylistSources::RemoteUrl === $playlist->source
+            ) {
                 continue;
             }
 
