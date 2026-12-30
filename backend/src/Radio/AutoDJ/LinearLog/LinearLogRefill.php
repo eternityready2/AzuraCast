@@ -8,6 +8,7 @@ use App\Container\EntityManagerAwareTrait;
 use App\Container\LoggerAwareTrait;
 use App\Entity\Enums\ClockWheelScheduleMode;
 use App\Entity\Enums\ClockWheelSlotTypes;
+use App\Entity\Enums\PlaylistSources;
 use App\Entity\Enums\StationMediaTypes;
 use App\Entity\Station;
 use App\Entity\StationClockWheel;
@@ -110,6 +111,18 @@ final class LinearLogRefill
 
     /** More top-up lines than an hour can hold, so only a runaway stops here. */
     private const int MAX_TOP_UPS_PER_HOUR = 20;
+
+    /**
+     * The boss's own programmes, never re-picked by the repeat replacement:
+     * Last Light (wheel 32; its pools 47 Worship: Mid & Slow and 53 Long Plays,
+     * boss: "Don't have it mess with the Last Light") and Rapture Ready Nights
+     * (playlist 57). Shows, streams and jingle pools are never re-picked either.
+     */
+    private const array REPEAT_REPLACE_PROTECTED_WHEELS = [32];
+    private const array REPEAT_REPLACE_PROTECTED_PLAYLISTS = [47, 53, 57];
+
+    /** How far a replacement's length may be from the line it replaces. */
+    public const int REPEAT_REPLACE_LENGTH_SECONDS = 30;
 
     /** Drop reasons that leave nothing to refill. */
     private const array NOT_REFILLED = [
@@ -906,6 +919,200 @@ final class LinearLogRefill
     }
 
     /** @param array<string, mixed> $payload what the line is, beyond the song: refill_of or top_up */
+    /**
+     * True when a log line must never be re-picked by the repeat replacement
+     * (see REPEAT_REPLACE_PROTECTED_*): its repeat is left to the rules as before.
+     */
+    public function isProtectedFromRepeatReplace(StationLogEntry $entry): bool
+    {
+        $playlist = $entry->playlist;
+        if (!$playlist instanceof StationPlaylist) {
+            return true;
+        }
+        if (
+            in_array($playlist->id, self::REPEAT_REPLACE_PROTECTED_PLAYLISTS, true)
+            || $playlist->is_programme
+            || $playlist->is_jingle
+            || PlaylistSources::Songs !== $playlist->source
+        ) {
+            return true;
+        }
+        $wheelId = $entry->payload['clock_wheel_id'] ?? null;
+
+        return null !== $wheelId && in_array((int)$wheelId, self::REPEAT_REPLACE_PROTECTED_WHEELS, true);
+    }
+
+    /**
+     * Another song from the line's own playlist (its approved rotation, nothing
+     * new) for a slot at $at: within REPEAT_REPLACE_LENGTH_SECONDS of $duration,
+     * closest first, and clear of the station's FULL separation rules (same song,
+     * title and artist within the duplicate-prevention window, in the log and in
+     * what has aired). The rules are never eased here: one repeat is not fixed
+     * by making another. Reads no other playlist, so it leaves the entity
+     * manager as it is.
+     */
+    public function pickSameRotationReplacement(
+        Station $station,
+        StationLogEntry $entry,
+        int $at,
+        float $duration,
+        ?int $excludeMediaId,
+    ): ?StationMedia {
+        $playlist = $entry->playlist;
+        if (!$playlist instanceof StationPlaylist) {
+            return null;
+        }
+
+        $range = max(60, (int)$station->backend_config->duplicate_prevention_time_range) * 60;
+
+        /** @var StationPlaylistMedia[] $rows */
+        $rows = $this->em->createQuery(
+            <<<'DQL'
+                SELECT spm, m FROM App\Entity\StationPlaylistMedia spm
+                JOIN spm.media m
+                WHERE spm.playlist = :playlist
+                AND m.length > 0
+                AND m.length < :programme
+                AND m.type NOT IN (:idTypes)
+                ORDER BY spm.last_played ASC
+            DQL
+        )->setParameter('playlist', $playlist)
+            ->setParameter('programme', self::PROGRAMME_MIN_SECONDS)
+            ->setParameter('idTypes', StationMediaTypes::stationIdTypeValues())
+            ->getResult();
+
+        $fits = [];
+        foreach ($rows as $spm) {
+            $media = $spm->media;
+            if ($media->id === $excludeMediaId || $media->id === $entry->media?->id) {
+                continue;
+            }
+            $diff = abs($media->getCalculatedLength() - $duration);
+            if ($diff > self::REPEAT_REPLACE_LENGTH_SECONDS) {
+                continue;
+            }
+            $fits[] = ['diff' => $diff, 'media' => $media];
+        }
+        if ([] === $fits) {
+            return null;
+        }
+
+        // Full rules against the log around the slot ...
+        $clear = self::clearOf($fits, $this->logNear($station, $at, $range), $range, true);
+
+        // ... and against what has really aired in the window before it.
+        $aired = $this->em->getConnection()->fetchFirstColumn(
+            'SELECT DISTINCT song_id FROM song_history WHERE station_id = ? AND timestamp_start >= ? AND timestamp_start <= ?',
+            [$station->id, gmdate('Y-m-d H:i:s', $at - $range), gmdate('Y-m-d H:i:s', $at)]
+        );
+        $airedIds = array_flip(array_map('strval', $aired));
+        $clear = array_values(array_filter(
+            $clear,
+            static fn(array $c): bool => !isset($airedIds[(string)$c['media']->song_id])
+        ));
+        if ([] === $clear) {
+            return null;
+        }
+
+        usort($clear, static fn(array $a, array $b): int => $a['diff'] <=> $b['diff']);
+
+        return $clear[0]['media'];
+    }
+
+    /**
+     * The Top-of-Hour swap has just aired $media early (at $airedAt) to land an
+     * hour on its ID. A later PLANNED line of the same song inside the
+     * duplicate-prevention window would only be dropped at air time and leave
+     * its hour short: replace it now, while there is time, with a song of the
+     * same length from its own rotation. Lines in protected programmes are only
+     * logged.
+     *
+     * At 22:52 the swap closed the 10pm hour with "Scandal of Grace", planned
+     * again at 23:49; the final check dropped that line, the 11pm hour came up
+     * 75s short and the air went dry before the ID (Tue 2026-12-29).
+     *
+     * @return int lines replaced
+     */
+    public function replaceLaterRepeats(Station $station, StationMedia $media, int $airedAt): int
+    {
+        $minutes = (int)$station->backend_config->duplicate_prevention_time_range;
+        if ($minutes <= 0) {
+            return 0;
+        }
+
+        /** @var StationLogEntry[] $later */
+        $later = $this->em->createQuery(
+            <<<'DQL'
+                SELECT e FROM App\Entity\StationLogEntry e
+                WHERE e.station = :station
+                AND e.media = :media
+                AND e.status = :planned
+                AND e.planned_at > :from
+                AND e.planned_at <= :until
+                ORDER BY e.planned_at ASC
+            DQL
+        )->setParameter('station', $station)
+            ->setParameter('media', $media)
+            ->setParameter('planned', StationLogEntry::STATUS_PLANNED)
+            ->setParameter('from', $airedAt + 60)
+            ->setParameter('until', $airedAt + $minutes * 60)
+            ->getResult();
+
+        $tz = $station->getTimezoneObject();
+        $airedAtText = CarbonImmutable::createFromTimestamp($airedAt, $tz)->format('g:i A');
+        $replaced = 0;
+        foreach ($later as $entry) {
+            if ($this->isProtectedFromRepeatReplace($entry)) {
+                $this->logger->notice(
+                    'Linear Log: a later repeat of the swap\'s song is in a protected programme; left as is.',
+                    ['log_entry_id' => $entry->id, 'song' => $entry->text, 'playlist' => $entry->playlist?->name]
+                );
+                continue;
+            }
+
+            $new = $this->pickSameRotationReplacement(
+                $station,
+                $entry,
+                (int)$entry->planned_at,
+                (float)$entry->duration,
+                $media->id
+            );
+            if (!$new instanceof StationMedia) {
+                $this->logger->notice(
+                    'Linear Log: no song of the same length and rotation clears the rules for a later repeat; left as is.',
+                    ['log_entry_id' => $entry->id, 'song' => $entry->text]
+                );
+                continue;
+            }
+
+            $planned = $entry->text ?? '';
+            $entry->media = $new;
+            $entry->text = $new->text;
+            $entry->title = $new->title;
+            $entry->artist = $new->artist;
+            $entry->duration = (float)$new->getCalculatedLength();
+            $entry->note = sprintf(
+                'Replaced: the Top-of-Hour swap aired this song at %s; planned: %s',
+                $airedAtText,
+                $planned
+            );
+            $this->em->persist($entry);
+            $replaced++;
+
+            $this->logger->notice('Linear Log: replaced a later repeat of the swap\'s song.', [
+                'log_entry_id' => $entry->id,
+                'planned' => $planned,
+                'now' => $new->text,
+            ]);
+        }
+
+        if ($replaced > 0) {
+            $this->em->flush();
+        }
+
+        return $replaced;
+    }
+
     public function writeLine(
         Station $station,
         StationMedia $media,

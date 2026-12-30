@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Radio\AutoDJ\LinearLog;
 
+use App\Container\ContainerAwareTrait;
 use App\Container\EntityManagerAwareTrait;
 use App\Container\LoggerAwareTrait;
 use App\Entity\Station;
@@ -11,6 +12,7 @@ use App\Entity\StationLogEntry;
 use App\Event\Radio\RevalidateQueuedSong;
 use App\Radio\AutoDJ\LinearLogPreviewContext;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
+use Throwable;
 
 /**
  * Hit the post on air: a log line that has not started when its hour ends does
@@ -43,6 +45,7 @@ use Symfony\Component\EventDispatcher\EventSubscriberInterface;
  */
 final class LinearLogHourGuard implements EventSubscriberInterface
 {
+    use ContainerAwareTrait;
     use EntityManagerAwareTrait;
     use LoggerAwareTrait;
 
@@ -150,6 +153,21 @@ final class LinearLogHourGuard implements EventSubscriberInterface
                 $entry->duration = (float)($row->duration ?? $row->media->length);
                 $this->em->persist($entry);
                 $this->em->flush();
+
+                // The swap aired this song early: a later planned line of it
+                // would only be dropped at air time and leave its hour short.
+                // Replace it now, while there is time (LinearLogRefill). Fetched
+                // here, not injected: the refill needs the event dispatcher this
+                // subscriber is built for.
+                try {
+                    $this->di->get(LinearLogRefill::class)
+                        ->replaceLaterRepeats($station, $row->media, $startsAt->getTimestamp());
+                } catch (Throwable $e) {
+                    $this->logger->warning(
+                        'Linear Log: replacing later repeats of the swap\'s song failed.',
+                        ['exception' => $e->getMessage()]
+                    );
+                }
             }
             return;
         }
