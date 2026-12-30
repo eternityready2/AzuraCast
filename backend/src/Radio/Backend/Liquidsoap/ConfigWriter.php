@@ -578,10 +578,16 @@ final class ConfigWriter implements EventSubscriberInterface
 
             foreach (array_chunk($scheduleSwitchesRemoteUrl, 168, true) as $scheduleSwitchesChunk) {
                 $scheduleSwitchesChunk[] = '({true}, radio)';
+                // replay_metadata=false: handing the air back from a stream show,
+                // the switch re-sent the AutoDJ's last title from before the show:
+                // the song the Top-of-Hour ID had discarded. The server took it as
+                // a new play, and the item really starting got no feedback (9:00
+                // hand-back after the Morning Show, Mon-Wed 2026-12-28..30). Every
+                // item that starts sends its own metadata.
                 $event->appendLines(
                     [
                         sprintf(
-                            'radio = switch(id="schedule_switch_remote_url", track_sensitive=false, [ %s ])',
+                            'radio = switch(id="schedule_switch_remote_url", track_sensitive=false, replay_metadata=false, [ %s ])',
                             implode(', ', $scheduleSwitchesChunk)
                         ),
                     ]

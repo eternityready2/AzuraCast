@@ -592,9 +592,15 @@ def azuracast.enable_autodj(s) =
     azuracast.autodj_transport_ready := true
     azuracast.autodj_fetch_next := fun () -> dynamic.fetch()
 
+    # replay_metadata = false: returning from the hold (or startup) blank to the
+    # transport, the fallback re-sent the transport's last title -- the song the
+    # Top-of-Hour ID had just discarded -- in the same instant as the held item's
+    # own start. The server logged the discarded song and the real item got no
+    # feedback (9:00:39 Wed 2026-12-30). Each new request sends its own metadata.
     dynamic_startup = fallback(
         id = "dynamic_startup",
         track_sensitive = false,
+        replay_metadata = false,
         [
             source.available(dynamic, {not azuracast.autodj_hold()}),
             source.available(
