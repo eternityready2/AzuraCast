@@ -161,6 +161,13 @@ let azuracast.autodj_hold = ref(false)
 # Normal track transitions never set this flag and keep their configured fade.
 let azuracast.autodj_clean_cut_pending = ref(false)
 
+# Set by the Top-of-Hour runtime. True while the station ID is due within the
+# outgoing item's crossfade window: the next item then waits for that item's last
+# sample instead of starting under its fade-out. The crossfade started the next
+# hour's held opener 3.9s before the 6:59:59 ID ("This Is Living", Wed
+# 2026-12-30 06:59:55) and the ID cut it. Default: never.
+let azuracast.crossfade_hold_next = ref(fun () -> false)
+
 # request.dynamic exposes fetch(), but the generic source reference above does
 # not retain that specialized method in its type. Publish a tiny callback so a
 # broadcast-clock owner can prepare the fresh request while its audio gate stays
@@ -734,6 +741,7 @@ def azuracast.live_aware_crossfade_impl(old, new) =
         metadata.cover.remove(new.metadata)
     )
 
+    hold_next = azuracast.crossfade_hold_next()
     if azuracast.autodj_clean_cut_pending() then
         # A broadcast-clock owner already faded the old programme to zero and
         # directly skipped its request.dynamic request. `cross` normally retains
@@ -743,6 +751,13 @@ def azuracast.live_aware_crossfade_impl(old, new) =
         azuracast.autodj_clean_cut_pending := false
         log.info(label="azuracast.crossfade", "Broadcast-clock clean cut: discarded buffered old crossfade tail.")
         new.source
+    elsif hold_next() then
+        # The ID is due before this crossfade would end: no overlap. The
+        # outgoing item plays to its last sample (the fit lands that on the ID
+        # target); the next one only starts after it, under the ID, where the
+        # Top-of-Hour code holds it to open the new hour.
+        log(label="azuracast.crossfade", "Top-of-Hour ID due: no overlap; the next item waits for the outgoing item's last sample.")
+        sequence([old.source, new.source])
     elsif azuracast.to_live() then
         # If going to the live show, play a simple sequence
         # fade out AutoDJ, do (almost) not fade in streamer

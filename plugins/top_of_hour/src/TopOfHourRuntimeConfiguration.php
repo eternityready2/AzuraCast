@@ -171,6 +171,30 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
             # aired, so FeedbackCommand rejects replays on fact instead.
             top_of_hour_held_started = ref(false)
 
+            # No crossfade into the next item when the ID is due within this
+            # window: the crossfade started the next hour's held opener 3.9s
+            # before the 6:59:59 ID ("This Is Living", Wed 2026-12-30 06:59:55)
+            # and the ID cut it after 4s. With no overlap the outgoing item
+            # ends on its last sample (the fit lands that on the target), the
+            # ID starts on time, and the next item only begins under the ID,
+            # where the ID start holds it to open the new hour.
+            top_of_hour_cross_hold_window_seconds = 15.0
+            azuracast.crossfade_hold_next := fun () -> begin
+                target = top_of_hour_id_target_epoch()
+                remaining = target - time()
+                top_of_hour_id_enabled()
+                and not top_of_hour_id_active()
+                and not azuracast.live_enabled()
+                and target > 0.0
+                and remaining > 0.0
+                and remaining <= top_of_hour_cross_hold_window_seconds
+            end
+
+            # Set at ID start when the item held to open the hour had already
+            # begun (its title then went out under the ID, where the muted
+            # underlay drops metadata); the release re-sends that title.
+            top_of_hour_resend_on_release = ref(false)
+
             def top_of_hour_id_in_early_window() =
                 target = top_of_hour_id_target_epoch()
                 remaining = target - time()
@@ -211,6 +235,10 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                     end
                 end
             end
+            # DEAD CODE (documented 2026-12-30, CTO): on_track never fires on this
+            # source (see the fit below, moved to on_metadata for that reason), so
+            # this guard has run 2 times in all the logs. Re-wiring it would start
+            # IDs early in some hours; that is a separate, Supervisor-approved change.
             source.methods(radio).on_track(synchronous=true, top_of_hour_id_guard_on_track)
 
             # Land the ID on its target (:59:59) instead of starting it early when
@@ -486,6 +514,7 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                 {top_of_hour_underlying_gain()},
                 radio
             )
+            radio_before_top_of_hour = insert_metadata(id="top_of_hour_title_resend", radio_before_top_of_hour)
             # Keep the processed underlay alive at zero gain while the ID owns the
             # air, so the inner crossfade operator stays clocked and can consume
             # the release-time clean cut instead of stranding a buffer that would
@@ -601,6 +630,7 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                     # was offered again at 9:49 (Tue 2026-12-29). Such an item
                     # is held instead and opens the hour at release.
                     transport_elapsed = azuracast.autodj_transport().elapsed()
+                    top_of_hour_resend_on_release := false
                     if not started_early and transport_elapsed > 1.0 then
                         # A clean-cut marker left armed by an earlier hour turns the
                         # discard into a no-op and the cut song carries on after the
@@ -614,6 +644,7 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                         # at a HARD :00, where no release mute runs. It never skips or
                         # drops the held item itself.
                         azuracast.autodj_clean_cut_pending := true
+                        top_of_hour_resend_on_release := transport_elapsed > 0.0
                         log("Top-of-Hour ID: no aired AutoDJ item (#{transport_elapsed}s); the loaded item is held to open the hour.")
                     end
                     # If no next song is ready yet, prefetch it now so the new hour
@@ -702,6 +733,25 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                 # Release the hold: the item that waited (the one shown as Playing
                 # Next) now starts from its beginning with its own metadata.
                 # The song to keep off the air/title was recorded at ID start.
+                #
+                # A held item that had already begun sent its title under the ID,
+                # where it was dropped, and resumes mid-track with no title of its
+                # own: Icecast (and Live365's song reports) kept "Station ID".
+                # Re-send its own title; the server dedupes on sq_id.
+                if
+                    not azuracast.live_enabled()
+                    and (top_of_hour_held_started() or top_of_hour_resend_on_release())
+                then
+                    held_meta = list.assoc.filter(
+                        fun (k, _) -> list.mem(k, ["title", "artist", "album", "song_id", "media_id", "playlist_id", "sq_id"]),
+                        azuracast.autodj_transport().last_metadata() ?? []
+                    )
+                    if held_meta != [] then
+                        radio_before_top_of_hour.insert_metadata(held_meta)
+                        log("Top-of-Hour ID: re-sent the held item's own title at release.")
+                    end
+                end
+                top_of_hour_resend_on_release := false
                 top_of_hour_held_started := false
                 azuracast.autodj_hold := false
                 if not azuracast.live_enabled() and not azuracast.autodj_fresh_ready() then
