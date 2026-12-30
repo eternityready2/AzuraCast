@@ -362,7 +362,18 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                 top_of_hour_id_rigid_drop_hook()()
             end
 
+            # The ID's start actions (ownership, AutoDJ hold, discard/held branch,
+            # prefetch) run exactly once per ID, from whichever comes first: the
+            # lane switch's transition, or the ID's own track start. A switch made
+            # while safe_fallback had the backup on air ran WITHOUT its transition,
+            # so the AutoDJ was never held and "Gloria Patri" was consumed silently
+            # under the ID (23:59:29 Tue 2026-12-29). The ref is filled in below,
+            # where top_of_hour_id_take_air is defined.
+            top_of_hour_id_entered = ref(false)
+            top_of_hour_id_take_air_ref = ref(fun () -> ())
+
             def top_of_hour_id_on_track(_) =
+                top_of_hour_id_take_air_ref()()
                 top_of_hour_id_active := true
                 rigid_schedule_toh_lane_owns_air := true
                 # request.queue removes the active request from its waiting queue;
@@ -370,7 +381,9 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                 top_of_hour_id.set_queue([])
                 log("Top-of-Hour ID: Station ID is on air; cleared duplicate staged tail.")
             end
-            source.methods(top_of_hour_id).on_track(synchronous=false, top_of_hour_id_on_track)
+            # synchronous=true: the hold must be set on the ID's first frame, like
+            # the transition does, not some frames later from a callback queue.
+            source.methods(top_of_hour_id).on_track(synchronous=true, top_of_hour_id_on_track)
 
             # Resolve a request without playing it so AutoCue is computed and cached
             # ahead of time; the item that opens the hour then starts instantly.
@@ -547,7 +560,11 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                 end
             end
 
-            def top_of_hour_id_enter(_, new) =
+            def top_of_hour_id_take_air() =
+              if top_of_hour_id_entered() then
+                ()
+              else
+                top_of_hour_id_entered := true
                 # Mark ownership synchronously; the request.queue on_track callback
                 # also sets this when metadata arrives, but must not be the timing
                 # primitive for a frame-accurate hold.
@@ -613,10 +630,17 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                 azuracast.autodj_retry_delay := 1.
 
                 log("Top-of-Hour ID: took wall-clock authority; underlay clocked at zero gain.")
+              end
+            end
+            top_of_hour_id_take_air_ref := top_of_hour_id_take_air
+
+            def top_of_hour_id_enter(_, new) =
+                top_of_hour_id_take_air()
                 new
             end
 
             def top_of_hour_id_exit(_, new) =
+                top_of_hour_id_entered := false
                 was_hard = top_of_hour_id_hard_boundary()
 
                 # Arm the post-release mute FIRST. Everything after this point is
@@ -747,6 +771,9 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
 
             def top_of_hour_set_target_epoch(value) =
                 top_of_hour_id_target_epoch := float_of_string(string.trim(value))
+                # A new hour's target while no ID owns the air: re-arm the once-per-ID
+                # start actions even if the last release ran without its transition.
+                if not top_of_hour_id_active() then top_of_hour_id_entered := false end
                 "Done!"
             end
             server.register(
