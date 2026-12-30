@@ -13,6 +13,7 @@ use App\Event\Radio\RevalidateQueuedSong;
 use App\Radio\AutoDJ\LinearLog\LinearLogRefill;
 use Carbon\CarbonImmutable;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
+use Throwable;
 
 /**
  * Removes a queued, not-yet-sent song when the same song airs again within the
@@ -143,46 +144,17 @@ final class QueuedRepeatGuard implements EventSubscriberInterface
             null !== $row->log_entry_id
             && $idTarget->getTimestamp() - $airsAt->getTimestamp() <= self::REPLACE_INSTEAD_WITHIN_SECONDS
         ) {
-            $entry = $this->em->find(StationLogEntry::class, $row->log_entry_id);
-            $refill = $this->di->get(LinearLogRefill::class);
-            if (
-                $entry instanceof StationLogEntry
-                && in_array($entry->status, [StationLogEntry::STATUS_PLANNED, StationLogEntry::STATUS_QUEUED], true)
-                && !$refill->isProtectedFromRepeatReplace($entry)
-            ) {
-                $new = $refill->pickSameRotationReplacement(
-                    $station,
-                    $entry,
-                    $airsAt->getTimestamp(),
-                    (float)($row->duration ?? $row->media->length),
-                    $row->media?->id
-                );
-                if ($new instanceof StationMedia) {
-                    $planned = $entry->text ?? '';
-                    $row->setSong($new);
-                    $row->media = $new;
-                    $row->duration = (float)$new->getCalculatedLength();
-                    $this->em->persist($row);
-
-                    $entry->media = $new;
-                    $entry->text = $new->text;
-                    $entry->title = $new->title;
-                    $entry->artist = $new->artist;
-                    $entry->duration = (float)$new->getCalculatedLength();
-                    $entry->note = sprintf(
-                        'Replaced at air time: the same song airs within %d minutes; planned: %s',
-                        $minutes,
-                        $planned
-                    );
-                    $this->em->persist($entry);
-                    $this->em->flush();
-
-                    $this->logger->notice(
-                        'Replaced a queued repeat near the ID with a song of the same length from its rotation.',
-                        ['queue_id' => $row->id, 'planned' => $planned, 'now' => $new->text]
-                    );
+            // This runs on the air-time queue path: any failure here falls
+            // back to the drop, exactly as before, so it can never starve the queue.
+            try {
+                if ($this->replaceNearId($station, $row, $airsAt, (int)$minutes)) {
                     return;
                 }
+            } catch (Throwable $e) {
+                $this->logger->warning(
+                    'Replacing a queued repeat near the ID failed; it is dropped as before.',
+                    ['queue_id' => $row->id, 'exception' => $e->getMessage()]
+                );
             }
         }
 
@@ -212,5 +184,62 @@ final class QueuedRepeatGuard implements EventSubscriberInterface
 
         $this->em->remove($row);
         $this->em->flush();
+    }
+
+    /**
+     * Give a queued repeat near its hour's ID another song of the same length
+     * from its own rotation (LinearLogRefill rules). Picks first, changes the
+     * row and its log line only once a song is found.
+     *
+     * @return bool true when the row was given another song
+     */
+    private function replaceNearId(
+        \App\Entity\Station $station,
+        \App\Entity\StationQueue $row,
+        CarbonImmutable $airsAt,
+        int $minutes,
+    ): bool {
+        $entry = $this->em->find(StationLogEntry::class, $row->log_entry_id);
+        $refill = $this->di->get(LinearLogRefill::class);
+        if (
+            $entry instanceof StationLogEntry
+            && in_array($entry->status, [StationLogEntry::STATUS_PLANNED, StationLogEntry::STATUS_QUEUED], true)
+            && !$refill->isProtectedFromRepeatReplace($entry)
+        ) {
+            $new = $refill->pickSameRotationReplacement(
+                $station,
+                $entry,
+                $airsAt->getTimestamp(),
+                (float)($row->duration ?? $row->media->length),
+                $row->media?->id
+            );
+            if ($new instanceof StationMedia) {
+                $planned = $entry->text ?? '';
+                $row->setSong($new);
+                $row->media = $new;
+                $row->duration = (float)$new->getCalculatedLength();
+                $this->em->persist($row);
+
+                $entry->media = $new;
+                $entry->text = $new->text;
+                $entry->title = $new->title;
+                $entry->artist = $new->artist;
+                $entry->duration = (float)$new->getCalculatedLength();
+                $entry->note = sprintf(
+                    'Replaced at air time: the same song airs within %d minutes; planned: %s',
+                    $minutes,
+                    $planned
+                );
+                $this->em->persist($entry);
+                $this->em->flush();
+
+                $this->logger->notice(
+                    'Replaced a queued repeat near the ID with a song of the same length from its rotation.',
+                    ['queue_id' => $row->id, 'planned' => $planned, 'now' => $new->text]
+                );
+                return true;
+            }
+        }
+        return false;
     }
 }
