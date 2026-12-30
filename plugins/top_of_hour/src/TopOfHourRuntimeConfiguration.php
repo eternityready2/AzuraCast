@@ -639,7 +639,16 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                 new
             end
 
-            def top_of_hour_id_exit(_, new) =
+            # The mirror of take_air: the release actions (mute arm, drops, AutoDJ
+            # hold released, state reset) run once per ID, from the lane switch's
+            # transition or, if that transition is skipped (a switch made while
+            # safe_fallback had the backup on air), from the watchdog below.
+            # Skipped, nothing else released the hold: the hold blank keeps the
+            # chain "ready", so not even the backup would have covered the silence.
+            def top_of_hour_id_give_back() =
+              if not top_of_hour_id_active() then
+                ()
+              else
                 top_of_hour_id_entered := false
                 was_hard = top_of_hour_id_hard_boundary()
 
@@ -716,9 +725,32 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                 end
 
                 azuracast.autodj_retry_delay := 10.
+              end
+            end
 
+            def top_of_hour_id_exit(_, new) =
+                top_of_hour_id_give_back()
                 new
             end
+
+            # The lane let go (should_play is false) but the ID still owns the air
+            # 2s later: its exit transition did not run. Give the air back.
+            top_of_hour_id_release_pending_since = ref(0.0)
+            def top_of_hour_id_release_watchdog() =
+                if top_of_hour_id_active() and not top_of_hour_id_should_play() then
+                    if top_of_hour_id_release_pending_since() == 0.0 then
+                        top_of_hour_id_release_pending_since := time()
+                    elsif time() - top_of_hour_id_release_pending_since() >= 2.0 then
+                        top_of_hour_id_release_pending_since := 0.0
+                        log("Top-of-Hour ID: the lane let go without its transition; giving the air back.")
+                        top_of_hour_id_give_back()
+                    end
+                else
+                    top_of_hour_id_release_pending_since := 0.0
+                end
+                0.5
+            end
+            thread.run.recurrent(delay=1.0, top_of_hour_id_release_watchdog)
 
             radio = switch(
                 id="top_of_hour_station_id",
