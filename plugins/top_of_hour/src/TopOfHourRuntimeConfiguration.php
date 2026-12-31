@@ -171,14 +171,6 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
             # aired, so FeedbackCommand rejects replays on fact instead.
             top_of_hour_held_started = ref(false)
 
-            # The sq_id the last ID start cut. A cut item that is never pulled
-            # again (a stream show takes the air at :00) stays the transport's
-            # current item, with its old elapsed time, until the next release.
-            # The next ID start then saw "aired 4.4s" and cut again, and that
-            # second cut removed the hour's opener loaded under the show: at
-            # 9:00:39 "Battle Belongs" aired under "Spot - mw id" (Thu 2026-12-31).
-            top_of_hour_last_cut_sq = ref("")
-
             # No crossfade into the next item when the ID is due within this
             # window: the crossfade started the next hour's held opener 3.9s
             # before the 6:59:59 ID ("This Is Living", Wed 2026-12-30 06:59:55)
@@ -637,23 +629,30 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                     # song aired under the spot's title, was never logged, and
                     # was offered again at 9:49 (Tue 2026-12-29). Such an item
                     # is held instead and opens the hour at release.
+                    #
+                    # "Aired" is decided by which request is current, not by
+                    # elapsed() alone: after a cut, request.dynamic loads the next
+                    # request as current at once (or when the early-window check
+                    # polls it, 7:59:29 under the Morning Show), while elapsed()
+                    # still holds the cut song's time. The 8:59:59 ID read 189s,
+                    # cut the 9:00 opener "Spot - mw id" that never aired, and at
+                    # 9:00:39 "Battle Belongs" aired 4:40 under the spot's title
+                    # (Thu 2026-12-31; Tue 2026-12-29 the same).
                     transport_elapsed = azuracast.autodj_transport().elapsed()
-                    transport_sq = list.assoc(default="", "sq_id", azuracast.autodj_transport().last_metadata() ?? [])
-                    already_cut = transport_sq != "" and transport_sq == top_of_hour_last_cut_sq()
+                    transport_aired = azuracast.autodj_current_aired()
                     top_of_hour_resend_on_release := false
-                    if not started_early and already_cut then
-                        # Still the item an earlier ID cut: its cut is pending and
-                        # takes effect at release. Cutting it again would cut the
-                        # next item instead, the one waiting to open this hour.
-                        azuracast.autodj_clean_cut_pending := true
-                        log("Top-of-Hour ID: the AutoDJ item (sq #{transport_sq}) was already cut at an earlier ID; not cut again, the loaded item opens the hour.")
-                    elsif not started_early and transport_elapsed > 1.0 then
+                    if not started_early and transport_aired and transport_elapsed > 1.0 then
                         # A clean-cut marker left armed by an earlier hour turns the
                         # discard into a no-op and the cut song carries on after the
                         # ID (2:59am 2026-09-24). This cut starts fresh.
                         azuracast.autodj_clean_cut_pending := false
                         azuracast.discard_autodj_current_cleanly()
-                        top_of_hour_last_cut_sq := transport_sq
+                    elsif not started_early and not transport_aired then
+                        # Loaded but never aired (or nothing loaded): held, not cut.
+                        # It sends its own title when it starts, so nothing is
+                        # re-sent at release.
+                        azuracast.autodj_clean_cut_pending := true
+                        log("Top-of-Hour ID: the current AutoDJ item has not aired yet; it is held to open the hour.")
                     elsif not started_early then
                         # Arm the one-shot clean-cut marker (its only consumer is the
                         # crossfade at the next track start): the held item then starts
@@ -755,9 +754,16 @@ final class TopOfHourRuntimeConfiguration implements EventSubscriberInterface
                 # where it was dropped, and resumes mid-track with no title of its
                 # own: Icecast (and Live365's song reports) kept "Station ID".
                 # Re-send its own title; the server dedupes on sq_id.
+                #
+                # Only when the transport's current request is the one that
+                # aired: otherwise last_metadata() is an older, cut song's title.
+                # A stream show's own song in the early window set
+                # held_started, and 8:00:00 re-sent "Welcome Home" (cut at
+                # 6:59:59) over the Morning Show (Thu 2026-12-31).
                 if
                     not azuracast.live_enabled()
                     and (top_of_hour_held_started() or top_of_hour_resend_on_release())
+                    and azuracast.autodj_current_aired()
                 then
                     held_meta = list.assoc.filter(
                         fun (k, _) -> list.mem(k, ["title", "artist", "album", "song_id", "media_id", "playlist_id", "sq_id"]),

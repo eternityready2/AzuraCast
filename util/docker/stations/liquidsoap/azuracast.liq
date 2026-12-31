@@ -174,6 +174,11 @@ let azuracast.crossfade_hold_next = ref(fun () -> false)
 # closed. The default no-op is replaced when AutoDJ is initialized.
 let azuracast.autodj_fetch_next = ref(fun () -> ())
 
+# The request id of the transport's current request ("" when there is none).
+# Published the same way as fetch() above: the generic source reference does
+# not keep request.dynamic's current() method.
+let azuracast.autodj_current_rid = ref(fun () -> "")
+
 # The username/display name of the last authenticated DJ.
 let azuracast.last_authenticated_dj = ref("")
 let azuracast.last_authenticated_dj_name = ref("")
@@ -584,6 +589,21 @@ def azuracast.autodj_fresh_ready() =
     azuracast.autodj_transport_ready() and source.is_ready(azuracast.autodj_transport())
 end
 
+# True only when the transport's current request has itself produced audio.
+# request.dynamic makes the next request "current" the moment the old one is
+# skipped, or when its readiness is checked, before it plays one frame, while
+# elapsed() and last_metadata() still describe the request that aired last.
+# So elapsed() alone cannot tell "mid-song" from "loaded, never aired": the
+# 8:59:59 ID read the 6:59:59-cut song's 189s and cut the 9:00 opener that had
+# been loaded under the Morning Show and never aired (Thu 2026-12-31, Tue
+# 2026-12-29). The request id in last_metadata() names the request that aired.
+def azuracast.autodj_current_aired() =
+    current_rid_of = azuracast.autodj_current_rid()
+    current_rid = current_rid_of()
+    aired_rid = list.assoc(default="", "rid", azuracast.autodj_transport().last_metadata() ?? [])
+    azuracast.autodj_transport_ready() and current_rid != "" and current_rid == aired_rid
+end
+
 def azuracast.enable_autodj(s) =
     dynamic = request.dynamic(
         id="next_song", 
@@ -598,6 +618,10 @@ def azuracast.enable_autodj(s) =
     azuracast.autodj_transport := dynamic
     azuracast.autodj_transport_ready := true
     azuracast.autodj_fetch_next := fun () -> dynamic.fetch()
+    azuracast.autodj_current_rid := fun () -> begin
+        r = dynamic.current()
+        if null.defined(r) then string(request.id(null.get(r))) else "" end
+    end
 
     # replay_metadata = false: returning from the hold (or startup) blank to the
     # transport, the fallback re-sent the transport's last title -- the song the
