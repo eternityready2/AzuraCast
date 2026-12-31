@@ -41,12 +41,35 @@ final class Writer
 
         $writeTags = $metadata->getKnownTags();
 
-        if (!empty($metadata->getExtraTags())) {
-            // GetID3 requires all tags for vorbiscomment & metaflac to have string values
-            // so we explicitly need to convert the extra tags into a multiline string
-            $writeTags['text'] = !empty(array_intersect(['vorbiscomment', 'metaflac'], $tagFormats))
-                ? implode(PHP_EOL, $metadata->getExtraTags())
-                : $metadata->getExtraTags();
+        // The media's extra metadata always lists every cue/fade key, unset ones as null:
+        // write only the keys that have a value.
+        $extraTags = array_filter(
+            $metadata->getExtraTags(),
+            static fn($value) => null !== $value && '' !== $value && !is_array($value)
+        );
+
+        // ID3v2 user text frames (TXXX) must each be ['description' => ..., 'data' => ...].
+        // Passing the key => value map as one value failed every MP3 write with
+        // "ID3v2 TXXX data is not properly structured": only the ID3v1 tag was written
+        // and the file kept its old ID3v2 title (station 1 media 5132, 2026-12-31).
+        $id3v2Txxx = null;
+
+        if (!empty($extraTags)) {
+            if (in_array('id3v2.3', $tagFormats, true)) {
+                $id3v2Txxx = [];
+                foreach ($extraTags as $tagName => $tagValue) {
+                    $id3v2Txxx[] = [
+                        'description' => (string)$tagName,
+                        'data' => (string)$tagValue,
+                    ];
+                }
+            } elseif (!empty(array_intersect(['vorbiscomment', 'metaflac'], $tagFormats))) {
+                // GetID3 requires all tags for vorbiscomment & metaflac to have string values
+                // so we explicitly need to convert the extra tags into a multiline string
+                $writeTags['text'] = implode(PHP_EOL, $extraTags);
+            } else {
+                $writeTags['text'] = $extraTags;
+            }
         }
 
         $artContents = $metadata->getArtwork();
@@ -64,6 +87,11 @@ final class Writer
         $tagData = array_map(function ($tagValue) {
             return [$tagValue];
         }, $writeTags);
+
+        if (null !== $id3v2Txxx) {
+            // Already a list of frames: not wrapped like the other tags.
+            $tagData['text'] = $id3v2Txxx;
+        }
 
         $tagwriter->tag_data = $tagData;
         $tagwriter->WriteTags();
